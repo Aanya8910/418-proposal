@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>In-Pass Draft Truncation for MoE Speculative Decoding</title>
+<title>Distinct-Expert MoE Kernels for Speculative Verification on Apple GPUs</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
          max-width: 860px; margin: 40px auto; padding: 0 16px; line-height: 1.55; color: #1f2328; }
@@ -18,69 +18,39 @@
 </style>
 </head>
 <body>
-  <h1>Cutting the Verify: In-Pass Draft Truncation for Mixture-of-Experts Speculative Decoding</h1>
+  <h1>Distinct-Expert MoE Kernels for Speculative Verification on Apple GPUs</h1>
   <p class="team">Anya Shankar (anyashan) &middot; Aanya Kochhar (aanyak) &middot; 15-418, Fall 2026</p>
 
   <h2>Summary</h2>
-  <p>We set out to make speculative-decoding verification cheaper for Mixture-of-Experts (MoE) models by deciding
-  during the forward pass which trailing draft rows are worth the extra expert-weight traffic they cause. Our week-1
-  go/no-go measurement on Granite-3.1-3B-A800M and Qwen3-30B-A3B came back no-go: deciding mid-pass cannot beat a
-  rule that decides before the pass. The same measurements showed that MLX's MoE kernel charges for every
-  (row, expert) pair rather than for each distinct expert, so our main deliverable is now a fused Metal MoE kernel
-  whose verify cost follows distinct experts, with a study of its cross-threadgroup synchronization and
-  memory-consistency litmus tests on Apple and NVIDIA GPUs.</p>
+  <p>We built and measured distinct-expert Mixture-of-Experts (MoE) kernels for the verify pass of speculative
+  decoding on Apple GPUs, where each draft row can route to different experts. Our original idea, cutting draft
+  tokens mid-pass from expert routing, failed our go/no-go test, so we built a fused Metal kernel that reads each
+  selected expert's weights once for all rows that chose it. The final kernel (v11, half-precision tiles with float32
+  accumulation) cuts MoE time by 14&ndash;17% and a full Granite-3.1-3B verify pass by 1.8&ndash;4.0% on a 32-core M5 Max,
+  and was faster in every measurement we made. A sweep of expert reuse shows why the gain is small: v11 trades stock
+  MLX's cost per (row, expert) pair for a smaller fixed cost plus near-peak reads of each distinct expert, so it wins
+  only while rows share experts. A synchronization study that fused the kernel's three dispatches into one was correct
+  but 5&ndash;18% slower, and memory-consistency litmus tests show that both an Apple M5 and an NVIDIA A100 need
+  device-scope ordering between threadgroups.</p>
 
   <h2>Reports</h2>
   <ul>
     <li><a href="proposal.html">Project Proposal</a> (Nov 9) &middot; <a href="proposal.pdf" download="418-proposal.pdf">PDF</a></li>
     <li><a href="milestone.html">Milestone Report</a> (Nov 23) &middot; <a href="milestone.pdf" download="418-milestone.pdf">PDF</a></li>
-    <li class="pending">Final Report (due Dec 10)</li>
+    <li><a href="final.pdf">Final Report</a> (Dec 10) &middot; <a href="final.pdf" download="418-final-report.pdf">PDF</a></li>
   </ul>
 
-  <h2>Work Completed So Far</h2>
+  <h2>Results</h2>
   <ul>
-    <li>Speculative decoding pipeline in MLX with per-layer expert-routing logs; verify cost measured at 1&ndash;8 rows on both models (Aanya).</li>
-    <li>Go/no-go replay of 2,442 logged verify rounds: in-pass truncation does not beat a pre-pass rule (Aanya); acceptance-signal probes confirm it (Anya).</li>
-    <li>Pre-pass truncation running inside mlx-lm, +13% tokens/s over verifying all drafts on Granite (Anya).</li>
-    <li>Bit-identity of kept rows after truncation, measured on both models (Anya).</li>
-    <li>Metal litmus tests on the M5 (Anya); CUDA trace replay and litmus tests on an NCSA Delta A100 (Aanya).</li>
-    <li>MLX C++/Metal extension skeleton building and passing its tests; fused-kernel design fixed (Anya).</li>
+    <li>Go/no-go: deciding mid-pass which drafts to keep cannot beat a rule that decides before the pass (at most 0.0% gain against a 5% bar).</li>
+    <li>Final kernel (v11) vs. stock MLX at 7&ndash;8 rows: 14&ndash;17% less MoE time, 1.8&ndash;4.0% faster verify pass, faster on all 16 prompts in an interleaved A/B test.</li>
+    <li>Reuse sweep: v11 costs 1.01 ms plus 135 &micro;s per distinct expert (89% of peak bandwidth), against stock's per-pair cost, with the two crossing at about 36 distinct experts.</li>
+    <li>Synchronization: one dispatch with ready flags or a grid barrier was 5&ndash;18% slower than three dispatches inside a real pass.</li>
+    <li>Litmus tests: both the M5 and the A100 need device-scope fences for handoffs between threadgroups.</li>
   </ul>
 
-  <h2>Schedule (updated Nov 23)</h2>
-<table>
-<thead>
-<tr>
-<th style="text-align: left;">Dates</th>
-<th style="text-align: left;">Milestones (owner)</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td style="text-align: left;">Mon Nov 23 – Wed Nov 25</td>
-<td style="text-align: left;">Milestone report, due Nov 23 (both). CUDA replay and litmus tests on a Delta A100, done Nov 23 (Aanya). Confirm the bf16 divergence on Qwen (Aanya). Global-barrier fused kernel (elected producer, coherent task table, tile queue) correct on one Granite layer against the float32 reference (Anya).</td>
-</tr>
-<tr>
-<td style="text-align: left;">Thu Nov 26 – Sun Nov 29 (Thanksgiving, lighter)</td>
-<td style="text-align: left;">Benchmark harness for the fused kernel: correctness against the trace's float32 reference and timing against gather_qmm at 1–8 rows on both models (Aanya). Mixed 4/8-bit weights and the per-tile-flag variant, timed at 1–8 rows with the harness (Anya).</td>
-</tr>
-<tr>
-<td style="text-align: left;">Mon Nov 30 – Wed Dec 2</td>
-<td style="text-align: left;">Fused kernel as an MLX extension op inside mlx-lm's MoE layer (Anya), integrated into the speculative decoding loop with a new verify cost table (Aanya). Litmus tests and Qwen bit-identity on the M5 Max (Anya).</td>
-</tr>
-<tr>
-<td style="text-align: left;">Thu Dec 3 – Sun Dec 6</td>
-<td style="text-align: left;">End-to-end evaluation: tokens/s with pre-pass truncation, fused vs. stock kernel, both models (both). Per-layer synchronization overhead for both schemes (Anya). Stretch: CUDA comparison on Delta (Aanya).</td>
-</tr>
-<tr>
-<td style="text-align: left;">Mon Dec 7 – Wed Dec 9</td>
-<td style="text-align: left;">Figures and final report (both), including sections on synchronization, litmus tests and the kernel (Anya).</td>
-</tr>
-<tr>
-<td style="text-align: left;">Thu Dec 10 – Fri Dec 11</td>
-<td style="text-align: left;">Final report due Dec 10; poster session Dec 11, 5:30–8:30pm (both).</td>
-</tr>
-</tbody>
-</table>
+  <h2>Code</h2>
+  <p><a href="https://github.com/anyashankar/mlx-lm/tree/aanya-milestone/project">github.com/anyashankar/mlx-lm</a>
+  (branch <code>aanya-milestone</code>, folder <code>project/</code>)</p>
 </body>
 </html>
